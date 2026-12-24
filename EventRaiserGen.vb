@@ -27,6 +27,8 @@ Public NotInheritable Class EventRaiserGen
         Public Property DelegateTypeName As String
         Public Property ContainingNamespace As String
         Public Property Accessibility As Accessibility
+        Public Property IsWeakMulticast As Boolean
+        Public Property IsPublicModule As Boolean
 
         ' Fixed in 1.2.4: Generated methods for `Friend Event`s are no longer `Internal Sub`.
         Public ReadOnly Property AccessibilityString As String
@@ -43,8 +45,6 @@ Public NotInheritable Class EventRaiserGen
     End Class
 
     Public Sub Initialize(context As IGIC) Implements IIncrementalGenerator.Initialize
-        Dim moduleAccessLevel As Accessibility
-
         ' Create a pipeline for VB.NET syntax nodes
         Dim syntaxProvider = context.SyntaxProvider.CreateSyntaxProvider(
             Function(syntaxNode, token)
@@ -67,9 +67,9 @@ Public NotInheritable Class EventRaiserGen
                 Dim moduleStatement = moduleBlock?.BlockStatement
 
                 ' NEW in 1.1.8: Check accessibility level for each module (fixed in 1.2.4)
-                moduleAccessLevel = gsc.SemanticModel.GetDeclaredSymbol(moduleStatement).DeclaredAccessibility
                 ' Return nothing if not in a module (should be filtered out by predicate)
                 If moduleStatement Is Nothing Then Return Nothing
+                Dim moduleAccessLevel = gsc.SemanticModel.GetDeclaredSymbol(moduleStatement).DeclaredAccessibility
 
                 ' Initialize collections
                 Dim parameters As New List(Of ParameterInfo)
@@ -119,6 +119,18 @@ Public NotInheritable Class EventRaiserGen
                     containingNamespace = namespaceDecl.NamespaceStatement.Name.ToString()
                 End If
 
+                Dim isWeakMulticast = eventDecl.AttributeLists.Any(
+                    Function(attributeList)
+                        Return attributeList.Attributes.Any(
+                            Function(attribute)
+                                Dim attributeName = attribute.Name.ToString()
+                                Return attributeName = "EnableWeakMulticast" OrElse
+                                       attributeName = "EnableWeakMulticastAttribute" OrElse
+                                       attributeName.EndsWith(".EnableWeakMulticast") OrElse
+                                       attributeName.EndsWith(".EnableWeakMulticastAttribute")
+                            End Function)
+                    End Function)
+
                 ' Get the accessibility level of the event
                 Dim eventSymbol = semanticModel.GetDeclaredSymbol(eventDecl)
                 Dim eventAccessibility = If(eventSymbol IsNot Nothing, eventSymbol.DeclaredAccessibility, Accessibility.Public)
@@ -134,7 +146,9 @@ Public NotInheritable Class EventRaiserGen
                     .IsDelegatePattern = isDelegateEvent,
                     .DelegateTypeName = delegateTypeName,
                     .ContainingNamespace = containingNamespace,
-                    .Accessibility = eventAccessibility
+                    .Accessibility = eventAccessibility,
+                    .IsWeakMulticast = isWeakMulticast,
+                    .IsPublicModule = moduleAccessLevel = Accessibility.Public
                 }
             End Function
         )
@@ -145,14 +159,16 @@ Public NotInheritable Class EventRaiserGen
         ' Group events by module name and merge namespaces
         Dim groupedByModule = filteredEvents.Collect().
             Select(Function(events, token)
-                       ' Group by module name
-                       Dim moduleGroups = events.GroupBy(Function(e) e.ModuleName)
+                       ' Group by namespace and module name so identical module names in different
+                       ' namespaces produce independent source files and module partial declarations.
+                       Dim moduleGroups = events.GroupBy(
+                           Function(e) e.ContainingNamespace & ChrW(31) & e.ModuleName)
 
                        ' For each module, merge the required namespaces from all events
                        Return moduleGroups.Select(
                            Function(group)
-                               Dim moduleName = group.Key
                                Dim eventsInModule = group.ToList()
+                               Dim moduleName = eventsInModule(0).ModuleName
 
                                ' Merge all namespaces from all events in this module
                                Dim allNamespaces As New HashSet(Of String)
@@ -174,7 +190,7 @@ Public NotInheritable Class EventRaiserGen
                                     .Events = eventsInModule,
                                     .RequiredNamespaces = allNamespaces.ToList(),
                                     .ContainingNamespace = containingNamespace,
-                                    .IsPublicModule = moduleAccessLevel = Accessibility.Public
+                                    .IsPublicModule = eventsInModule(0).IsPublicModule
                                 }
                            End Function).ToList()
                    End Function)
@@ -193,7 +209,11 @@ Public NotInheritable Class EventRaiserGen
                 For Each modInfo As ModuleInfo In moduleInfos
                     ' Generate a single file for this module with all event raisers
                     Dim sourceCode = GenerateModuleRaiseMethods(modInfo)
-                    Dim fileName = $"{modInfo.ModuleName}_EventRaisers.g.vb"
+                    Dim namespacePrefix = If(
+                        String.IsNullOrEmpty(modInfo.ContainingNamespace),
+                        String.Empty,
+                        modInfo.ContainingNamespace.Replace("."c, "_"c) & "_")
+                    Dim fileName = $"{namespacePrefix}{modInfo.ModuleName}_EventRaisers.g.vb"
 
                     sourceContext.AddSource(
                         fileName, SourceText.From(sourceCode, System.Text.Encoding.UTF8))
@@ -330,10 +350,13 @@ DefaultCase:            Dim desc As String = pInfo.ParamName
         code.AppendLine()
         code.AppendLine("Option Explicit On")
         code.AppendLine("Option Strict On")
+        code.AppendLine("Option Infer Off")
         code.AppendLine()
 
         Dim namespaces = If(modInfo.RequiredNamespaces, New List(Of String))
         If Not namespaces.Contains("System.Threading.Tasks") Then namespaces.Add("System.Threading.Tasks")
+        If modInfo.Events.Any(Function(evt) evt.IsWeakMulticast) AndAlso
+           Not namespaces.Contains("System") Then namespaces.Add("System")
 
         ' Add collected namespaces (sorted for consistency)
         If namespaces.Count > 0 Then
@@ -351,7 +374,7 @@ DefaultCase:            Dim desc As String = pInfo.ParamName
         End If
         ' Begin module with proper module accessibility
         Dim accessModifier = If(modInfo.IsPublicModule, "Public", "Friend")
-        
+
         code.AppendLine($"Partial {accessModifier} Module {modInfo.ModuleName}")
         code.AppendLine()
         code.AppendLine("    ''' <summary>")
@@ -390,7 +413,10 @@ DefaultCase:            Dim desc As String = pInfo.ParamName
             For Each pInfo As ParameterInfo In evtInfo.Parameters
                 Dim pTypeName = pInfo.ParamType
                 For Each ns As String In namespaces
-                    If pInfo.ParamType.StartsWith(ns) Then
+                    If pInfo.ParamType = ns Then
+                        pTypeName = ns
+                        Exit For
+                    ElseIf pInfo.ParamType.StartsWith(ns & ".") Then
                         pTypeName = pInfo.ParamType.Substring(ns.Length + 1)
                         Exit For
                     End If
@@ -408,9 +434,93 @@ DefaultCase:            Dim desc As String = pInfo.ParamName
             Next pInfo
             Dim args = String.Join(", ", argList)
 
+            If evtInfo.IsWeakMulticast Then
+                Dim weakDelegateType As String = If(evtInfo.IsDelegatePattern AndAlso
+                    Not String.IsNullOrWhiteSpace(evtInfo.DelegateTypeName),
+                    evtInfo.DelegateTypeName,
+                    If(evtInfo.Parameters.Count = 0, "Action",
+                       "Action(Of " & String.Join(", ", evtInfo.Parameters.Select(
+                           Function(p)
+                               Dim weakParamType = p.ParamType
+                               For Each ns As String In namespaces
+                                   If weakParamType = ns Then
+                                       weakParamType = ns
+                                   ElseIf weakParamType.StartsWith(ns & ".") Then
+                                       weakParamType = weakParamType.Substring(ns.Length + 1)
+                                       Exit For
+                                   End If
+                               Next ns
+                               Return weakParamType
+                           End Function)) & ")"))
+
+                Dim weakFieldName = "_" & evtInfo.EventName & "Weak"
+                Dim weakEventName = evtInfo.EventName & "Weak"
+                code.AppendLine($"    ''' <summary>")
+                code.AppendLine($"    ''' A weak-multicast backing field for the <see cref=""{evtInfo.EventName}""/> event.")
+                code.AppendLine($"    ''' </summary>")
+                code.AppendLine($"    Private ReadOnly {weakFieldName} As New WeakMulticastEvent(Of {weakDelegateType})")
+                code.AppendLine()
+                code.AppendLine($"    ''' <summary>")
+                code.AppendLine($"    ''' The weak multicast event for the <see cref=""{evtInfo.EventName}""/> event.")
+                code.AppendLine($"    ''' </summary>")
+                For Each pInfo As ParameterInfo In evtInfo.Parameters
+                    code.AppendLine($"    ''' <param name=""{pInfo.ParamName}"">{ParameterDescription(pInfo)}</param>")
+                Next pInfo
+                code.AppendLine($"    {evtInfo.AccessibilityString} Custom Event {weakEventName} As {weakDelegateType}")
+                code.AppendLine($"        AddHandler(value As {weakDelegateType})")
+                code.AppendLine($"            {weakFieldName}.AddHandler(value)")
+                code.AppendLine($"        End AddHandler")
+                code.AppendLine($"        RemoveHandler(value As {weakDelegateType})")
+                code.AppendLine($"            {weakFieldName}.RemoveHandler(value)")
+                code.AppendLine($"        End RemoveHandler")
+                code.AppendLine($"        RaiseEvent({params})")
+                code.AppendLine($"            {weakFieldName}.RaiseEvent({args})")
+                code.AppendLine($"        End RaiseEvent")
+                code.AppendLine($"    End Event")
+                code.AppendLine()
+
+                code.AppendLine($"    ''' <summary>")
+                code.AppendLine($"    ''' Raises the weak <see cref=""{weakEventName}""/> event directly.")
+                code.AppendLine($"    ''' </summary>")
+                For Each pInfo As ParameterInfo In evtInfo.Parameters
+                    code.AppendLine($"    ''' <param name=""{pInfo.ParamName}"">{ParameterDescription(pInfo)}</param>")
+                Next pInfo
+                code.AppendLine($"    {evtInfo.AccessibilityString} Sub RaiseEvent_{evtInfo.EventName}Weak({params})")
+                code.AppendLine($"        RaiseEvent {weakEventName}({args})")
+                code.AppendLine($"    End Sub")
+                code.AppendLine()
+
+                code.AppendLine($"    ''' <summary>")
+                code.AppendLine($"    ''' Asynchronously raises the weak <see cref=""{weakEventName}""/> event.")
+                code.AppendLine($"    ''' </summary>")
+                For Each pInfo As ParameterInfo In evtInfo.Parameters
+                    code.AppendLine($"    ''' <param name=""{pInfo.ParamName}"">{ParameterDescription(pInfo)}</param>")
+                Next pInfo
+                code.AppendLine($"    ''' <param name=""withDelaySec"">The delay in seconds before raising the event. Default is 0.</param>")
+                code.AppendLine($"    ''' <returns>A task representing the asynchronous operation.</returns>")
+                code.AppendLine($"    {evtInfo.AccessibilityString} Async Function RaiseEventAsync_{evtInfo.EventName}Weak({params}{comma}Optional withDelaySec As Double = 0) As Task")
+                code.AppendLine($"        If withDelaySec < 0 Then Throw New ArgumentOutOfRangeException(NameOf(withDelaySec), ""Delay seconds must be non-negative."")")
+                code.AppendLine($"        If withDelaySec > 0 Then Await Task.Delay(TimeSpan.FromSeconds(withDelaySec))")
+                code.AppendLine($"        Await Task.Run(Sub() RaiseEvent {weakEventName}({args}))")
+                code.AppendLine($"    End Function")
+                code.AppendLine()
+
+                code.AppendLine($"    ''' <summary>")
+                code.AppendLine($"    ''' Schedules the weak <see cref=""{weakEventName}""/> event to be raised later.")
+                code.AppendLine($"    ''' </summary>")
+                For Each pInfo As ParameterInfo In evtInfo.Parameters
+                    code.AppendLine($"    ''' <param name=""{pInfo.ParamName}"">{ParameterDescription(pInfo)}</param>")
+                Next pInfo
+                code.AppendLine($"    ''' <param name=""withPriority"">The priority value to raise the event with. Higher-priority events are raised first.</param>")
+                code.AppendLine($"    {evtInfo.AccessibilityString} Sub ScheduleEvent_{evtInfo.EventName}Weak({params}{comma}Optional withPriority As Integer = 0)")
+                code.AppendLine($"        {modInfo.ModuleName}.EventScheduler.ScheduleEventAction(Sub() RaiseEvent {weakEventName}({args}), withPriority)")
+                code.AppendLine($"    End Sub")
+                code.AppendLine()
+            End If
+
             ' Generate the raise method
             code.AppendLine($"    ''' <summary>")
-            code.AppendLine($"    ''' Raises the <see cref=""{evtInfo.EventName}""/> event (direct invocation).")
+            code.AppendLine($"    ''' Raises the <see cref=""{evtInfo.EventName}""/> event directly.")
             code.AppendLine($"    ''' </summary>")
             ' Add parameter documentation
             For Each pInfo As ParameterInfo In evtInfo.Parameters

@@ -7,6 +7,7 @@ Public Module HelperClassDefs
 
 Option Explicit On
 Option Strict On
+Option Infer Off
 Imports System
 Imports System.Collections.Generic
 Imports System.Linq
@@ -81,16 +82,34 @@ Public NotInheritable Class ModuleEventScheduler
     ''' raised when <see cref=""RaiseScheduledEvents""/> is invoked.
     ''' </remarks>
     Public Sub ScheduleEventAction(eventAction As Action, Optional priorityValue As Integer = 0)
-        ArgumentNullException.ThrowIfNull(eventAction)
+        If eventAction Is Nothing Then Throw New ArgumentNullException(NameOf(eventAction))
         SyncLock _lock
             _pendingEvents.Add(New EventItem(eventAction, priorityValue, _pendingEvents.Count))
         End SyncLock
     End Sub
 
     ''' <summary>
-    ''' Raises all scheduled event actions in priority order. Exceptions will be logged or traced if any event action fails.
+    ''' Raises all scheduled event actions and invokes an optional callback for each exception.
     ''' </summary>
-    ''' <param name=""loggerAction"">An optional action to log exceptions that occur while raising events.</param>
+    ''' <param name=""loggerAction"">An optional callback used to log exceptions. Exceptions are not rethrown after this callback returns.</param>
+    ''' <remarks>
+    ''' If no callback is provided, the exception is traced and execution breaks in an attached debugger.
+    ''' </remarks>
+    Public Sub RaiseScheduledEvents(Optional loggerAction As Action(Of Exception) = Nothing)
+        If loggerAction Is Nothing Then
+            RaiseScheduledEvents(CType(Nothing, Func(Of Exception, Boolean)))
+        Else
+            RaiseScheduledEvents(Function(ex As Exception)
+                                     loggerAction.Invoke(ex)
+                                     Return False
+                                 End Function)
+        End If
+    End Sub
+
+    ''' <summary>
+    ''' Raises all scheduled event actions in priority order. Exceptions are handled by an optional callback.
+    ''' </summary>
+    ''' <param name=""loggerAction"">An optional function that handles exceptions. Return True to rethrow the exception; return False to continue raising remaining events.</param>
     ''' <remarks>
     ''' <para>
     ''' This method is thread-safe and should be called during a phase where event handling is safe,
@@ -108,7 +127,7 @@ Public NotInheritable Class ModuleEventScheduler
     ''' multiple times; each call will raise all events that were scheduled since the last call.
     ''' </para>
     ''' </remarks>
-    Public Sub RaiseScheduledEvents(Optional loggerAction As Action(Of Exception) = Nothing)
+    Public Sub RaiseScheduledEvents(loggerAction As Func(Of Exception, Boolean))
         Dim actionsToRaise As Action() = Array.Empty(Of Action)()
         SyncLock _lock
             If _pendingEvents.Count = 0 Then Exit Sub
@@ -126,7 +145,7 @@ Public NotInheritable Class ModuleEventScheduler
                 atn.Invoke()
             Catch ex As Exception
                 If loggerAction IsNot Nothing Then
-                    loggerAction.Invoke(ex)
+                    If loggerAction.Invoke(ex) Then Throw
                 Else
                     Trace.TraceError(ex.ToString())
                     If Debugger.IsAttached Then Stop
@@ -174,7 +193,9 @@ End Class"
 
 Option Explicit On
 Option Strict On
+Option Infer Off
 Imports System
+Imports System.Reflection
 Imports System.Collections.Generic
 Imports System.Linq
 Imports System.Linq.Expressions
@@ -183,7 +204,7 @@ Imports System.Linq.Expressions
 ''' Provides a thread-safe collection of weakly referenced event handlers that can be invoked
 ''' without preventing their targets from being garbage collected.
 ''' </summary>
-''' <typeparam name=""TDelegate""><![CDATA[The type of delegate to manage. It must be a delegate type.]]></typeparam>
+''' <typeparam name=""TDelegate"">The type of delegate to manage. It must be a delegate type.</typeparam>
 ''' <remarks>
 ''' <para>
 ''' This class is designed to help prevent memory leaks in event-driven architectures where long-lived
@@ -259,15 +280,15 @@ Public NotInheritable Class WeakMulticastEvent(Of TDelegate As Class)
     ''' <summary>
     ''' Adds a weakly referenced event handler.
     ''' </summary>
-    ''' <param name=""handler""><![CDATA[The event handler to add. It must be a delegate type.]]></param>
-    ''' <exception cref=""ArgumentNullException""><![CDATA[Thrown when <paramref name=""handler""/> is Nothing.]]></exception>
-    ''' <exception cref=""ArgumentException""><![CDATA[Thrown when <paramref name=""handler""/> is not a delegate type.]]></exception>
+    ''' <param name=""handler"">The event handler to add. It must be a delegate type.</param>
+    ''' <exception cref=""ArgumentNullException"">Thrown when <paramref name=""handler""/> is Nothing.</exception>
+    ''' <exception cref=""ArgumentException"">Thrown when <paramref name=""handler""/> is not a delegate type.</exception>
     ''' <remarks>
     ''' Dead handlers are removed from the collection before the new handler is added, helping to keep
     ''' the collection clean and efficient.
     ''' </remarks>
     Public Sub [AddHandler](handler As TDelegate)
-        ArgumentNullException.ThrowIfNull(handler)
+        If handler Is Nothing Then Throw New ArgumentNullException(NameOf(handler))
         If TypeOf handler IsNot [Delegate] Then
             Throw New ArgumentException(""Event handler must be a delegate type."", NameOf(handler))
         End If
@@ -301,7 +322,7 @@ Public NotInheritable Class WeakMulticastEvent(Of TDelegate As Class)
     ''' <summary>
     ''' Raises the event by invoking all live handlers with the specified arguments.
     ''' </summary>
-    ''' <param name=""args""><![CDATA[The arguments to pass to the event handlers.]]></param>
+    ''' <param name=""args"">The arguments to pass to the event handlers.</param>
     ''' <remarks>
     ''' <para>
     ''' Dead handlers are removed from the collection before the live handlers are invoked, ensuring that
@@ -312,7 +333,15 @@ Public NotInheritable Class WeakMulticastEvent(Of TDelegate As Class)
     ''' faster than <see cref=""[Delegate].DynamicInvoke""/>.
     ''' </para>
     ''' </remarks>
+    ''' <exception cref=""ArgumentException"">Thrown when the number of arguments does not match the delegate signature.</exception>
     Public Sub [RaiseEvent](ParamArray args As Object())
+        If args Is Nothing Then args = Array.Empty(Of Object)()
+        Dim expectedArgumentCount As Integer = GetType(TDelegate).GetMethod(""Invoke"").GetParameters().Length
+        If args.Length <> expectedArgumentCount Then
+            Throw New ArgumentException(
+                $""Expected {expectedArgumentCount} arguments but received {args.Length}."",
+                NameOf(args))
+        End If
         Dim liveHandlers As New List(Of TDelegate)
         SyncLock _lock
             ' Iterate backward to safely remove dead handlers without skipping elements
@@ -326,7 +355,7 @@ Public NotInheritable Class WeakMulticastEvent(Of TDelegate As Class)
             Next i
         End SyncLock
         ' Invoke all handlers outside the lock to avoid deadlocks
-        For Each hdlr In liveHandlers
+        For Each hdlr As TDelegate In liveHandlers
             _invoker(hdlr, args)
         Next hdlr
     End Sub
@@ -343,10 +372,10 @@ Public NotInheritable Class WeakMulticastEvent(Of TDelegate As Class)
         Get
             SyncLock _lock
                 Dim count As Integer = 0
-                For Each he In _handlers
+                For Each hdlr As HandlerEntry In _handlers
                     Dim target As TDelegate = Nothing
-                    If he.TryGetHandler(target) Then count += 1
-                Next he
+                    If hdlr.TryGetHandler(target) Then count += 1
+                Next hdlr
                 Return count
             End SyncLock
         End Get
@@ -394,20 +423,20 @@ Public NotInheritable Class WeakMulticastEvent(Of TDelegate As Class)
     ''' Creates a strongly typed invocation delegate for the specified delegate type.
     ''' </summary>
     ''' <returns>An action that invokes the delegate with the specified arguments.</returns>
-    ''' <exception cref=""InvalidOperationException""><![CDATA[Thrown when the delegate type does not expose an Invoke method.]]></exception>
+    ''' <exception cref=""InvalidOperationException"">Thrown when the delegate type does not expose an Invoke method.</exception>
     Private Shared Function CreateInvokeAction() As Action(Of TDelegate, Object())
-        Dim delegateType = GetType(TDelegate)
-        Dim invokeMethod = delegateType.GetMethod(""Invoke"")
+        Dim delegateType As Type = GetType(TDelegate)
+        Dim invokeMethod As MethodInfo = delegateType.GetMethod(""Invoke"")
         If invokeMethod Is Nothing Then Throw New InvalidOperationException(
             $""Delegate type '{delegateType.Name}' does not have an Invoke method."")
 
         ' Create expression tree for strongly-typed invocation
-        Dim delegateParam = Expression.Parameter(delegateType, ""handler"")
-        Dim argsParam = Expression.Parameter(GetType(Object()), ""args"")
+        Dim delegateParam As ParameterExpression = Expression.Parameter(delegateType, ""handler"")
+        Dim argsParam As ParameterExpression = Expression.Parameter(GetType(Object()), ""args"")
 
         ' Convert arguments to match the delegate's parameter types
-        Dim parameters = invokeMethod.GetParameters()
-        Dim argExpressions = parameters.Select(
+        Dim parameters As ParameterInfo() = invokeMethod.GetParameters()
+        Dim argExpressions As Expression() = parameters.Select(
             Function(p, i)
                 Return Expression.Convert(
                     Expression.ArrayIndex(argsParam, Expression.Constant(i)),
@@ -416,12 +445,20 @@ Public NotInheritable Class WeakMulticastEvent(Of TDelegate As Class)
             End Function).ToArray()
 
         ' Create invocation expression
-        Dim invokeExpression = Expression.Call(delegateParam, invokeMethod, argExpressions)
+        Dim invokeExpression As Expression = Expression.Call(delegateParam, invokeMethod, argExpressions)
 
         ' Compile and return the strongly-typed action
         Return Expression.Lambda(Of Action(Of TDelegate, Object()))(
             invokeExpression, delegateParam, argsParam
         ).Compile()
     End Function
+End Class
+
+''' <summary>
+''' Enables the source-generated weak multicast event for the marked event.
+''' </summary>
+<AttributeUsage(AttributeTargets.Event, AllowMultiple:=False)>
+Public NotInheritable Class EnableWeakMulticastAttribute
+    Inherits Attribute
 End Class"
 End Module
